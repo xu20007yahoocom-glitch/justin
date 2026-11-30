@@ -1,13 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import type { VercelRequest, VercelResponse } from "@vercel/node";
-import telegramStatus from "../api/telegram/status.js";
-import telegramSettings from "../api/telegram/settings.js";
-import telegramTest from "../api/telegram/test.js";
-import telegramLogs from "../api/telegram/logs.js";
-import legacyStatus from "../api/whatsapp/status.js";
-import legacySettings from "../api/whatsapp/settings.js";
-import legacyTest from "../api/whatsapp/test.js";
+import disabledApiHandler from "../api/[...path].js";
 import cron from "../api/cron.js";
 
 function responseRecorder() {
@@ -47,36 +43,81 @@ function request(method: string, route: string, body?: unknown, authorization?: 
   } as unknown as VercelRequest;
 }
 
-test("notification management endpoints fail closed without exposing config or reporting success", () => {
+test("merged Telegram endpoints preserve methods and fail closed without exposing config", () => {
   const disabled = [
-    [telegramStatus, "GET", "/api/telegram/status"],
-    [telegramSettings, "POST", "/api/telegram/settings"],
-    [telegramTest, "POST", "/api/telegram/test"],
-    [telegramLogs, "GET", "/api/telegram/logs"]
+    ["GET", "/api/telegram/status", "安全登入系统尚未完成，通知功能暂时停用。"],
+    ["POST", "/api/telegram/settings", "安全登入系统尚未完成，通知功能暂时停用。"],
+    ["POST", "/api/telegram/test", "安全登入系统尚未完成，测试通知功能暂时停用。"],
+    ["GET", "/api/telegram/logs", "安全登入与用户隔离尚未完成，通知记录暂时不可用。"]
   ] as const;
-  for (const [handler, method, route] of disabled) {
+  for (const [method, route, message] of disabled) {
     const result = responseRecorder();
-    handler(request(method, route, { telegramBotToken: "submitted-secret" }), result.response);
+    disabledApiHandler(
+      request(method, route, method === "POST" ? { telegramBotToken: "submitted-secret" } : undefined),
+      result.response
+    );
     assert.equal(result.status(), 503);
     const body = result.payload();
     assert.ok(typeof body === "object" && body !== null && "error" in body);
     const error = body.error;
     assert.ok(typeof error === "object" && error !== null && "code" in error && "message" in error);
     assert.equal(error.code, "AUTHENTICATION_UNAVAILABLE");
-    assert.equal(typeof error.message, "string");
+    assert.equal(error.message, message);
     assert.equal(result.headers.get("cache-control"), "private, no-store, max-age=0");
     assert.doesNotMatch(JSON.stringify(body), /submitted-secret|telegramBotToken|telegramChatId|success/);
   }
 });
 
-test("legacy WhatsApp routes are deprecated and do not return notification data", () => {
-  for (const handler of [legacyStatus, legacySettings, legacyTest]) {
+test("WhatsApp legacy URLs remain disabled without reading or changing notification data", () => {
+  const disabled = [
+    ["GET", "/api/whatsapp/status?view=1", "/api/telegram/status"],
+    ["POST", "/api/whatsapp/settings", "/api/telegram/settings"],
+    ["POST", "/api/whatsapp/test", "/api/telegram/test"],
+    ["DELETE", "/api/whatsapp/test", "/api/telegram/test"]
+  ] as const;
+  for (const [method, route, replacement] of disabled) {
     const result = responseRecorder();
-    handler(request("POST", "/api/whatsapp/legacy", { telegramBotToken: "submitted-secret" }), result.response);
+    disabledApiHandler(request(method, route, { telegramBotToken: "submitted-secret" }), result.response);
     assert.equal(result.status(), 410);
     assert.equal(result.headers.get("cache-control"), "private, no-store, max-age=0");
-    assert.doesNotMatch(JSON.stringify(result.payload()), /submitted-secret|telegramBotToken|telegramChatId|success/);
+    const body = result.payload();
+    assert.ok(typeof body === "object" && body !== null && "error" in body);
+    assert.ok(typeof body.error === "object" && body.error !== null && "code" in body.error && "message" in body.error);
+    const error = body.error;
+    assert.equal(error.code, "DEPRECATED");
+    const message = error.message;
+    if (typeof message !== "string") assert.fail("Expected a deprecation message");
+    assert.match(message, new RegExp(replacement.replaceAll("/", "\\/")));
+    assert.doesNotMatch(JSON.stringify(body), /submitted-secret|telegramBotToken|telegramChatId|success/);
   }
+});
+
+test("unknown API paths return JSON 404 and preserve compatibility rewrites", () => {
+  const result = responseRecorder();
+  disabledApiHandler(request("GET", "/api/not-a-route"), result.response);
+  assert.equal(result.status(), 404);
+  assert.deepEqual(result.payload(), {
+    error: { code: "NOT_FOUND", message: "API route not found." }
+  });
+
+  const config = JSON.parse(readFileSync(path.join(process.cwd(), "vercel.json"), "utf8")) as {
+    rewrites: Array<{ source: string; destination: string }>;
+  };
+  assert.ok(config.rewrites.some((rewrite) =>
+    rewrite.source === "/api/stocks/analyze" && rewrite.destination === "/api/analyze"
+  ));
+  assert.ok(config.rewrites.some((rewrite) => rewrite.source === "/((?!api/).*)"));
+});
+
+test("merged Telegram endpoint preserves method validation", () => {
+  const result = responseRecorder();
+  disabledApiHandler(request("POST", "/api/telegram/status"), result.response);
+  assert.equal(result.status(), 405);
+  assert.equal(result.headers.get("allow"), "GET");
+  assert.equal(result.headers.get("cache-control"), "private, no-store, max-age=0");
+  assert.deepEqual(result.payload(), {
+    error: { code: "METHOD_NOT_ALLOWED", message: "不支援此請求方式。" }
+  });
 });
 
 test("cron rejects missing and invalid credentials before making any provider request", async () => {
