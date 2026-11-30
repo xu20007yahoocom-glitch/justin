@@ -6,6 +6,7 @@
 import { useState, useEffect, useRef } from "react";
 import { Sparkles, RefreshCw, AlertTriangle, Play, Pause, Clock } from "lucide-react";
 import { StockQuote, AIAnalysisResult } from "./types.js";
+import { normalizeQuotes } from "./quoteUtils.js";
 import { StockCard } from "./components/StockCard.js";
 import { StockChart } from "./components/StockChart.js";
 import { PortfolioCalculator } from "./components/PortfolioCalculator.js";
@@ -24,6 +25,8 @@ export default function App() {
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [countdown, setCountdown] = useState<number>(30);
   const countdownTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const requestSeqRef = useRef<number>(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   // Analyses map
   const [analyses, setAnalyses] = useState<Record<string, AIAnalysisResult | null>>({
@@ -41,34 +44,27 @@ export default function App() {
 
   // Fetch stocks function with Safety Sanitize
   const fetchStocks = async (range: string, isSilent: boolean = false) => {
+    const sequence = ++requestSeqRef.current;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     if (!isSilent) setIsLoading(true);
     setError(null);
     try {
-      const response = await fetch(`/api/stocks?range=${range}`);
+      const response = await fetch(`/api/stocks?range=${encodeURIComponent(range)}`, { signal: controller.signal });
       if (!response.ok) {
-        throw new Error(`Failed to load stock data: ${response.statusText}`);
+        throw new Error(`Failed to load stock data (HTTP ${response.status})`);
       }
-      const data: StockQuote[] = await response.json();
-      
-      // 🛡️ 防崩溃的核心：对 API 返回的所有字段强行清洗兜底
-      const sanitizedData = (Array.isArray(data) ? data : []).map(item => ({
-        ...item,
-        price: Number(item?.price) || 0,
-        change: Number(item?.change) || 0,
-        changePercent: Number(item?.changePercent) || 0,
-        high: Number(item?.high) || 0,
-        low: Number(item?.low) || 0,
-        open: Number(item?.open) || 0,
-        previousClose: Number(item?.previousClose) || 0,
-      }));
-
-      setStocks(sanitizedData);
+      const data = normalizeQuotes(await response.json());
+      if (sequence !== requestSeqRef.current) return;
+      setStocks(data);
       setCountdown(30);
     } catch (err: any) {
+      if (err?.name === "AbortError" || sequence !== requestSeqRef.current) return;
       console.error(err);
       setError(err.message || "An error occurred while fetching prices.");
     } finally {
-      if (!isSilent) setIsLoading(false);
+      if (sequence === requestSeqRef.current) setIsLoading(false);
     }
   };
 
@@ -76,13 +72,25 @@ export default function App() {
   const runAnalysis = async (symbol: string) => {
     setIsAnalyzingMap(prev => ({ ...prev, [symbol]: true }));
     try {
-      const response = await fetch("/api/stocks/analyze", {
+      const response = await fetch("/api/analyze", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ symbol })
       });
       if (!response.ok) {
-        throw new Error(`Failed to analyze stock: ${response.statusText}`);
+        let message = `Analysis request failed (HTTP ${response.status})`;
+        try {
+          const body: unknown = await response.json();
+          if (typeof body === "object" && body !== null && "error" in body) {
+            const apiError = body.error;
+            if (typeof apiError === "object" && apiError !== null && "message" in apiError && typeof apiError.message === "string") {
+              message = apiError.message;
+            }
+          }
+        } catch {
+          // Keep the explicit HTTP error if the response is not JSON.
+        }
+        throw new Error(message);
       }
       const data: AIAnalysisResult = await response.json();
       setAnalyses(prev => ({ ...prev, [symbol]: data }));
@@ -119,6 +127,8 @@ export default function App() {
     };
   }, [autoRefresh, selectedRange]);
 
+  useEffect(() => () => abortRef.current?.abort(), []);
+
   const activeStock = stocks.find(s => s.symbol === selectedSymbol);
 
   return (
@@ -138,6 +148,9 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-4">
+          <a href="/stocks" className="hidden sm:inline-flex rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-600 hover:border-slate-400 hover:text-slate-900">
+            证券目录
+          </a>
           <div className="hidden sm:flex items-center gap-2 text-xs text-slate-500 font-semibold bg-slate-100/80 px-3 py-1.5 rounded-full border border-slate-200/50">
             <Clock className="w-3.5 h-3.5 text-slate-400" />
             <span>Auto Refresh: {autoRefresh ? `${countdown}s` : "PAUSED"}</span>
@@ -163,6 +176,17 @@ export default function App() {
 
       {/* Main Container */}
       <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 mt-8 space-y-8">
+        <a
+          href="/stocks"
+          className="flex items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-sm transition hover:border-slate-400"
+        >
+          <div>
+            <div className="text-sm font-bold text-slate-900">搜索公司并查看走势图</div>
+            <div className="mt-1 text-xs text-slate-500">按代号或名称查找证券候选记录，进入单一证券历史图表</div>
+          </div>
+          <span className="rounded-xl bg-slate-900 px-3 py-2 text-xs font-semibold text-white">打开证券目录</span>
+        </a>
+
         {error && (
           <div id="error-banner" className="flex items-center gap-3 p-4 bg-rose-50 border border-rose-200 text-rose-800 rounded-2xl">
             <AlertTriangle className="w-5 h-5 flex-shrink-0 text-rose-500" />

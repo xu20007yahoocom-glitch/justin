@@ -2,6 +2,7 @@ import React, { useState, useEffect } from "react";
 import { Briefcase, Plus, Minus, RefreshCw, Trash2, TrendingUp, TrendingDown, DollarSign } from "lucide-react";
 import { ResponsiveContainer, PieChart, Pie, Cell, Tooltip, Legend } from "recharts";
 import { StockQuote, PortfolioItem } from "../types";
+import { hasPrice, isLivePrice, MISSING, formatSigned, formatPercent } from "../quoteUtils";
 
 interface PortfolioCalculatorProps {
   stocks: StockQuote[];
@@ -76,7 +77,7 @@ export const PortfolioCalculator: React.FC<PortfolioCalculatorProps> = ({ stocks
     setErrorMsg(null);
     const existing = portfolio.find(item => item.symbol === editSymbol);
     const stock = stocks.find(s => s.symbol === editSymbol);
-    const livePrice = stock ? stock.price : 0;
+    const livePrice = hasPrice(stock) ? stock.price : null;
 
     if (operationMode === "adjust") {
       if (existing) {
@@ -85,13 +86,13 @@ export const PortfolioCalculator: React.FC<PortfolioCalculatorProps> = ({ stocks
         setInputStopLoss(existing.stopLossPrice ? existing.stopLossPrice.toString() : "");
       } else {
         setInputShares("");
-        setInputCost(livePrice > 0 ? livePrice.toFixed(2) : "");
+        setInputCost(livePrice !== null && livePrice > 0 ? livePrice.toFixed(2) : "");
         setInputStopLoss("");
       }
     } else {
       // For buy or sell, default the cost to the live price of the stock, shares to empty
       setInputShares("");
-      setInputCost(livePrice > 0 ? livePrice.toFixed(2) : "");
+      setInputCost(livePrice !== null && livePrice > 0 ? livePrice.toFixed(2) : "");
       setInputStopLoss(existing?.stopLossPrice ? existing.stopLossPrice.toString() : "");
     }
   }, [editSymbol, operationMode, portfolio, stocks]);
@@ -109,7 +110,7 @@ export const PortfolioCalculator: React.FC<PortfolioCalculatorProps> = ({ stocks
       const item = updatedPortfolio[i];
       if (item.stopLossPrice && item.stopLossPrice > 0) {
         const stock = stocks.find(s => s.symbol === item.symbol);
-        if (stock && stock.price <= item.stopLossPrice) {
+        if (isLivePrice(stock) && stock.price <= item.stopLossPrice) {
           // Trigger stop-loss!
           const gain = item.shares * (stock.price - item.avgCost);
           realizedPLGain += gain;
@@ -260,25 +261,43 @@ export const PortfolioCalculator: React.FC<PortfolioCalculatorProps> = ({ stocks
   };
 
   // Calculate portfolio totals
+  // Missing quotes do not contribute a cost-basis proxy to current value or P/L.
   let totalCost = 0;
+  let pricedCost = 0;
   let totalCurrentValue = 0;
-  let dailyChange = 0;
+  let pricedCount = 0;
+  let staleCount = 0;
+  let dailySum = 0;
+  let dailyBase = 0;
+  let dailyCount = 0;
 
   const itemsWithValues = portfolio.map(item => {
     const stock = stocks.find(s => s.symbol === item.symbol);
-    const livePrice = stock ? stock.price : item.avgCost;
-    const stockChangePercent = stock ? stock.changePercent : 0;
-    const stockChange = stock ? stock.change : 0;
-
-    const value = item.shares * livePrice;
+    const quote = hasPrice(stock) ? stock : null;
     const cost = item.shares * item.avgCost;
-    const gainLoss = value - cost;
-    const gainLossPercent = cost > 0 ? (gainLoss / cost) * 100 : 0;
-    const todayChange = item.shares * stockChange;
-
     totalCost += cost;
-    totalCurrentValue += value;
-    dailyChange += todayChange;
+    let livePrice: number | null = null;
+    let value: number | null = null;
+    let gainLoss: number | null = null;
+    let gainLossPercent: number | null = null;
+    let todayChange: number | null = null;
+
+    if (quote) {
+      livePrice = quote.price;
+      value = item.shares * livePrice;
+      gainLoss = value - cost;
+      gainLossPercent = cost > 0 ? (gainLoss / cost) * 100 : null;
+      pricedCost += cost;
+      totalCurrentValue += value;
+      pricedCount += 1;
+      if (quote.status === "stale") staleCount += 1;
+      if (quote.change !== null) {
+        todayChange = item.shares * quote.change;
+        dailySum += todayChange;
+        dailyBase += item.shares * (livePrice - quote.change);
+        dailyCount += 1;
+      }
+    }
 
     return {
       ...item,
@@ -288,17 +307,22 @@ export const PortfolioCalculator: React.FC<PortfolioCalculatorProps> = ({ stocks
       cost,
       gainLoss,
       gainLossPercent,
-      todayChange
+      todayChange,
+      isStale: quote?.status === "stale"
     };
   });
 
-  const overallGainLoss = totalCurrentValue - totalCost;
-  const overallGainLossPercent = totalCost > 0 ? (overallGainLoss / totalCost) * 100 : 0;
-  const dailyChangePercent = totalCurrentValue > 0 ? (dailyChange / (totalCurrentValue - dailyChange)) * 100 : 0;
+  const missingPriceCount = portfolio.length - pricedCount;
+  const overallGainLoss: number | null = pricedCount > 0 ? totalCurrentValue - pricedCost : null;
+  const overallGainLossPercent: number | null =
+    overallGainLoss !== null && pricedCost > 0 ? (overallGainLoss / pricedCost) * 100 : null;
+  const dailyChange: number | null = dailyCount > 0 ? dailySum : null;
+  const dailyChangePercent: number | null =
+    dailyChange !== null && dailyBase > 0 ? (dailyChange / dailyBase) * 100 : null;
 
   // Pie chart data
   const pieData = itemsWithValues
-    .filter(item => item.value > 0)
+    .filter((item): item is typeof item & { value: number } => item.value !== null && item.value > 0)
     .map(item => ({
       name: item.symbol,
       value: parseFloat(item.value.toFixed(2))
@@ -324,15 +348,21 @@ export const PortfolioCalculator: React.FC<PortfolioCalculatorProps> = ({ stocks
         <div className="my-2">
           <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">当前持仓总市值</span>
           <div className="text-4xl font-extrabold text-slate-900 font-sans tracking-tight mt-1">
-            ${totalCurrentValue.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+            {pricedCount === 0 ? MISSING : `$${totalCurrentValue.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
           </div>
+          {(missingPriceCount > 0 || staleCount > 0) && (
+            <p className="mt-1 text-[10px] leading-snug text-amber-700">
+              {missingPriceCount > 0 ? `${missingPriceCount} 档持仓目前无价格，已排除在市值与损益之外。` : ""}
+              {staleCount > 0 ? ` ${staleCount} 档使用最后有效的旧价格。` : ""}
+            </p>
+          )}
           <div className="flex flex-wrap gap-x-4 gap-y-1.5 mt-3 pt-2 border-t border-slate-50">
-            <div className={`flex items-center text-xs font-semibold ${overallGainLoss >= 0 ? "text-emerald-600" : "text-rose-600"}`}>
-              {overallGainLoss >= 0 ? <TrendingUp className="w-3.5 h-3.5 mr-1" /> : <TrendingDown className="w-3.5 h-3.5 mr-1" />}
-              <span>账面浮盈: {overallGainLoss >= 0 ? "+" : ""}{overallGainLoss.toFixed(2)} ({overallGainLossPercent.toFixed(2)}%)</span>
+            <div className={`flex items-center text-xs font-semibold ${overallGainLoss === null ? "text-slate-400" : overallGainLoss >= 0 ? "text-emerald-600" : "text-rose-600"}`}>
+              {overallGainLoss === null ? null : overallGainLoss >= 0 ? <TrendingUp className="w-3.5 h-3.5 mr-1" /> : <TrendingDown className="w-3.5 h-3.5 mr-1" />}
+              <span>账面浮盈: {formatSigned(overallGainLoss)} ({formatPercent(overallGainLossPercent)})</span>
             </div>
-            <div className={`flex items-center text-xs font-semibold ${dailyChange >= 0 ? "text-emerald-600" : "text-rose-600"}`}>
-              <span>今日盈亏: {dailyChange >= 0 ? "+" : ""}{dailyChange.toFixed(2)} ({dailyChangePercent.toFixed(2)}%)</span>
+            <div className={`flex items-center text-xs font-semibold ${dailyChange === null ? "text-slate-400" : dailyChange >= 0 ? "text-emerald-600" : "text-rose-600"}`}>
+              <span>今日盈亏: {formatSigned(dailyChange)} ({formatPercent(dailyChangePercent)})</span>
             </div>
             <div className={`flex items-center text-xs font-semibold ${realizedPL >= 0 ? "text-emerald-600" : "text-rose-600"}`}>
               <span>已实现盈亏: {realizedPL >= 0 ? "+" : ""}{realizedPL.toFixed(2)}</span>
@@ -616,8 +646,11 @@ export const PortfolioCalculator: React.FC<PortfolioCalculatorProps> = ({ stocks
                     </div>
                   </div>
                   <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
-                    <span className={`font-mono font-bold ${item.gainLoss >= 0 ? "text-emerald-600" : "text-rose-600"}`}>
-                      {item.gainLoss >= 0 ? "+" : ""}{item.gainLoss.toFixed(2)}
+                    <span
+                      className={`font-mono font-bold ${item.gainLoss === null ? "text-slate-400" : item.gainLoss >= 0 ? "text-emerald-600" : "text-rose-600"}`}
+                      title={item.gainLoss === null ? "目前无价格，无法计算损益" : item.isStale ? "使用最后有效的旧价格" : undefined}
+                    >
+                      {formatSigned(item.gainLoss)}{item.isStale ? " *" : ""}
                     </span>
                     <button
                       id={`btn-delete-${item.symbol}`}

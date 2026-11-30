@@ -1,23 +1,37 @@
 export interface PriceHistoryPoint {
-  date: string;
+  timestamp: number;
   price: number;
 }
 
 /** 與既有 Yahoo 行情資料提供者相容的歷史價格點名稱。 */
 export type HistoricalDataPoint = PriceHistoryPoint;
 
+export type QuoteStatus = "ok" | "stale" | "unavailable";
+export type PriceAdjustment = "split_adjusted_not_dividend_adjusted" | "unknown";
+
 export interface StockQuote {
   symbol: string;
   companyName: string;
-  price: number;
-  change: number;
-  changePercent: number;
-  open: number;
-  high: number;
-  low: number;
-  previousClose: number;
-  volume: number;
-  lastUpdated: string;
+  status: QuoteStatus;
+  source: string | null;
+  unavailableReason: string | null;
+  range: string;
+  currency: string | null;
+  priceAdjustment: PriceAdjustment;
+  timezone: string | null;
+  price: number | null;
+  change: number | null;
+  changePercent: number | null;
+  previousClose: number | null;
+  rangeChange: number | null;
+  rangeChangePercent: number | null;
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  volume: number | null;
+  marketTime: string | null;
+  fetchedAt: string;
+  lastSuccessAt: string | null;
   history: PriceHistoryPoint[];
 }
 
@@ -345,10 +359,120 @@ export interface CompanyProfile {
 
 export interface PortfolioItem {
   symbol: string;
+  securityId?: string;
+  exchange?: CompanyExchange;
   shares: number;
   /** 加權平均持有成本；與 PortfolioCalculator 的 persisted 資料格式一致。 */
   avgCost: number;
   /** 可選的自動停損觸發價格。 */
   stopLossPrice?: number;
   [key: string]: unknown;
+}
+
+export type CompanyExchange = "NASDAQ" | "NYSE" | "NYSE_AMERICAN";
+export type CompanySecurityType = "common_stock" | "adr" | "unknown";
+
+export interface CompanyDirectoryRecord {
+  company: {
+    id: string | null;
+    name: string;
+    summary: string | null;
+    country: string | null;
+    sector: string | null;
+    industry: string | null;
+    website: string | null;
+  };
+  security: {
+    id: string;
+    symbol: string;
+    sourceSymbol: string;
+    quoteSymbol: string | null;
+    exchange: CompanyExchange;
+    exchangeName: string;
+    market: string | null;
+    mic: string;
+    type: CompanySecurityType;
+    rawType: string | null;
+    classificationBasis: string;
+  };
+  source: {
+    name: "FinanceDatabase";
+    version: string;
+    updatedAt: string;
+  };
+}
+
+export interface CompanyDirectoryExchangeStats {
+  sourceRecords: number;
+  activeRecords: number;
+  delistedRecords: number;
+  excludedRecords: number;
+  importedRecords: number;
+}
+
+export interface CompanyDirectoryMetadata {
+  source: "FinanceDatabase";
+  sourceCommit: string;
+  generatedAt: string;
+  sourceRecordCount: number;
+  activeRecordCount: number;
+  delistedRecordCount: number;
+  excludedRecordCount: number;
+  duplicateRecordsRemoved: number;
+  recordCount: number;
+  exchangeStats: Record<CompanyExchange, CompanyDirectoryExchangeStats>;
+  exchangeCounts: Record<CompanyExchange, number>;
+  securityTypeCounts: Record<CompanySecurityType, number>;
+  excludedByReason: Record<string, number>;
+  sourceFieldAudit: {
+    columns: string[];
+    columnsByFile: Record<string, string[]>;
+    securityTypeColumns: string[];
+    etfFundIdentifierColumns: string[];
+    listingStatusColumn: string | null;
+    exchangeColumn: string | null;
+    micColumn: string | null;
+    marketColumn: string | null;
+    fieldMappings: Record<string, string | null>;
+  };
+  exclusionAudit: {
+    sourceIdentified: {
+      delistedRecordCount: number;
+      activeInstrumentRecordCount: number;
+      byReason: Record<string, number>;
+    };
+    inferredByName: {
+      recordCount: number;
+      byReason: Record<string, number>;
+      samples: Array<{ exchange: CompanyExchange; symbol: string; name: string; reason: string }>;
+      possibleEquitySamples: Array<{ exchange: CompanyExchange; symbol: string; name: string; reason: string }>;
+      possibleEquityRecordCount: number;
+      possibleMultipleClassSamples: Array<{ exchange: CompanyExchange; symbol: string; name: string; reason: string }>;
+      possibleMultipleClassRecordCount: number;
+    };
+  };
+  classificationBasisCounts: Record<string, number>;
+  filteringRules: string[];
+}
+
+export interface CompanyDirectorySnapshot {
+  metadata: CompanyDirectoryMetadata;
+  records: CompanyDirectoryRecord[];
+}
+
+export interface CompanyDirectorySearchResponse {
+  records: CompanyDirectoryRecord[];
+  resultCount: number;
+  page: number;
+  pageSize: number;
+  directoryCount: number;
+  metadata: CompanyDirectoryMetadata;
+  facets: {
+    exchanges: CompanyExchange[];
+    securityTypes: CompanySecurityType[];
+    sectors: string[];
+    industries: string[];
+    hasUnclassifiedSector: boolean;
+    hasUnclassifiedIndustry: boolean;
+  };
 }

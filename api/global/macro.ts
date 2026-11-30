@@ -1,4 +1,5 @@
 import type { VercelRequest, VercelResponse } from "@vercel/node";
+import type { IncomingHttpHeaders } from "node:http";
 import { EIA_MAJOR_ENERGY_COUNTRIES, getEiaCountryEnergy, type EiaCountryEnergy, type EiaEnergyMetric, type EiaResult, type EiaInternationalObservation } from "../../lib/providers/eia.js";
 import { FRED_MAJOR_RATE_DEFINITIONS, getFredCountryRate, getFredLatestObservation, type FredCountryRate, type FredLatestObservation, type FredRateMetric, type FredResult } from "../../lib/providers/fred.js";
 import { getMacroRssNews, type MacroRssArticle, type MacroRssCategoryResult } from "../../lib/providers/macro-news-rss.js";
@@ -33,6 +34,18 @@ const EIA_METRIC_LABELS: ReadonlyArray<{ id: EiaEnergyMetric["id"]; label: strin
 interface CachedMacro {
   value: GlobalMacroReference;
   expiresAt: number;
+}
+
+interface MacroRequest {
+  method?: string;
+  headers?: IncomingHttpHeaders;
+  query?: { refresh?: string | string[] };
+}
+
+interface MacroResponse {
+  setHeader(name: string, value: string): unknown;
+  status(code: number): MacroResponse;
+  json(value: unknown): unknown;
 }
 
 let macroCache: CachedMacro | null = null;
@@ -404,18 +417,18 @@ function waitForManualRefresh(operation: Promise<GlobalMacroReference>): Promise
   });
 }
 
-function requestIdFor(req: VercelRequest): string {
+function requestIdFor(req: MacroRequest): string {
   const raw = req.headers?.["x-macro-request-id"];
   const requested = Array.isArray(raw) ? raw[0] : raw;
   return typeof requested === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(requested) ? requested : createRefreshId();
 }
 
-function isRefreshRequest(req: VercelRequest): boolean {
+function isRefreshRequest(req: MacroRequest): boolean {
   const value = req.query?.refresh;
   return value === "1" || (Array.isArray(value) && value.includes("1"));
 }
 
-export default async function handler(req: VercelRequest, res: VercelResponse): Promise<void> {
+export async function handleMacroRequest(req: MacroRequest, res: MacroResponse): Promise<void> {
   if (req.method !== "GET") { res.status(405).json({ error: "Method not allowed" }); return; }
   try {
     const requestId = requestIdFor(req);
@@ -450,4 +463,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     res.setHeader("X-Macro-Refresh-Status", "unavailable");
     res.status(200).json(unavailable("全球宏观数据暂时不可用，请稍后再试"));
   }
+}
+
+export default async function handler(req: VercelRequest, res: VercelResponse): Promise<void> {
+  await handleMacroRequest(req, res);
 }

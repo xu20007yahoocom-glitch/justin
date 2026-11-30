@@ -4,6 +4,25 @@ import fs from "fs";
 import dotenv from "dotenv";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, Type } from "@google/genai";
+import {
+  STOCKS_METADATA,
+  fetchAllStocks,
+  fetchStockFromYahoo,
+  isValidSymbol,
+  normalizeRange
+} from "./lib/stocksData.js";
+import { formatQuoteLine } from "./lib/quoteMessage.js";
+import { handleMacroRequest } from "./api/global/macro.js";
+import type { StockQuote } from "./src/types.js";
+import {
+  CompanyDirectoryQueryError,
+  companyDirectorySnapshot,
+  findCompanySecurity,
+  parseCompanyDirectoryQuery,
+  searchCompanyDirectory
+} from "./lib/companyDirectory.js";
+import { buildAnalysisContext } from "./lib/analysisData.js";
+import { allowCompanyHistoryRequest, getCompanyHistory } from "./lib/companyHistory.js";
 
 dotenv.config();
 
@@ -26,200 +45,227 @@ if (apiKey) {
     }
   });
 } else {
-  console.warn("GEMINI_API_KEY is not defined. AI Analysis will operate in simulation mode.");
-}
-
-// Preset stock metadata
-const STOCKS_METADATA: Record<string, { companyName: string; fallbackPrice: number }> = {
-  UGI: { companyName: "UGI Corporation", fallbackPrice: 24.50 },
-  LNG: { companyName: "Cheniere Energy, Inc.", fallbackPrice: 178.20 },
-  DXCM: { companyName: "Dexcom, Inc.", fallbackPrice: 88.40 },
-  PTEN: { companyName: "Patterson-UTI Energy, Inc.", fallbackPrice: 10.25 }
-};
-
-// Simple helper to generate fallback historical data if Yahoo Finance fails
-function generateFallbackHistory(symbol: string, range: string): { date: string; price: number }[] {
-  const basePrice = STOCKS_METADATA[symbol]?.fallbackPrice || 100;
-  const history: { date: string; price: number }[] = [];
-  const now = new Date();
-  
-  let points = 30;
-  let intervalDays = 1;
-  let isIntraday = false;
-
-  if (range === "1d") {
-    points = 24;
-    isIntraday = true;
-  } else if (range === "5d") {
-    points = 20;
-    intervalDays = 0.25;
-  } else if (range === "1mo" || range === "30d" || range === "1m") {
-    points = 30;
-    intervalDays = 1;
-  } else if (range === "6mo" || range === "6m") {
-    points = 26;
-    intervalDays = 7;
-  } else if (range === "1y") {
-    points = 52;
-    intervalDays = 7;
-  }
-
-  let currentPrice = basePrice * (0.9 + Math.random() * 0.2); // Random initial offset
-  for (let i = points; i >= 0; i--) {
-    const d = new Date(now.getTime() - i * intervalDays * 24 * 60 * 60 * 1000);
-    let dateStr = "";
-    if (isIntraday) {
-      const hours = d.getHours().toString().padStart(2, "0");
-      const minutes = d.getMinutes().toString().padStart(2, "0");
-      dateStr = `${hours}:${minutes}`;
-    } else {
-      const month = (d.getMonth() + 1).toString().padStart(2, "0");
-      const day = d.getDate().toString().padStart(2, "0");
-      dateStr = `${month}/${day}`;
-    }
-
-    // Daily walk
-    const changePercent = (Math.random() - 0.49) * 0.03; // Slight upward bias
-    currentPrice = currentPrice * (1 + changePercent);
-    history.push({
-      date: dateStr,
-      price: parseFloat(currentPrice.toFixed(2))
-    });
-  }
-
-  return history;
-}
-
-// Fetch single stock chart from Yahoo Finance or fallback
-async function fetchStockFromYahoo(symbol: string, range: string = "1mo") {
-  let yahooRange = "1mo";
-  let yahooInterval = "1d";
-
-  // Normalize range
-  if (range === "1d") {
-    yahooRange = "1d";
-    yahooInterval = "5m";
-  } else if (range === "5d") {
-    yahooRange = "5d";
-    yahooInterval = "15m";
-  } else if (range === "1m" || range === "1mo") {
-    yahooRange = "1mo";
-    yahooInterval = "1d";
-  } else if (range === "6m" || range === "6mo") {
-    yahooRange = "6mo";
-    yahooInterval = "1d";
-  } else if (range === "1y") {
-    yahooRange = "1y";
-    yahooInterval = "1d";
-  }
-
-  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${symbol}?range=${yahooRange}&interval=${yahooInterval}`;
-  
-  try {
-    const response = await fetch(url, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Accept": "application/json"
-      }
-    });
-
-    if (!response.ok) {
-      throw new Error(`HTTP error ${response.status} from Yahoo Finance`);
-    }
-
-    const data: any = await response.json();
-    const result = data?.chart?.result?.[0];
-    if (!result) {
-      throw new Error(`No chart result found for ${symbol}`);
-    }
-
-    const meta = result.meta;
-    const timestamps: number[] = result.timestamp || [];
-    const quotes = result.indicators?.quote?.[0] || {};
-    const closePrices: (number | null)[] = quotes.close || [];
-    const openPrices: (number | null)[] = quotes.open || [];
-    const highPrices: (number | null)[] = quotes.high || [];
-    const lowPrices: (number | null)[] = quotes.low || [];
-    const volumes: (number | null)[] = quotes.volume || [];
-
-    const price = meta.regularMarketPrice || closePrices[closePrices.length - 1] || STOCKS_METADATA[symbol].fallbackPrice;
-    const prevClose = meta.chartPreviousClose || meta.previousClose || price;
-    const change = price - prevClose;
-    const changePercent = (change / prevClose) * 100;
-
-    // Build history
-    const history: { date: string; price: number }[] = [];
-    for (let i = 0; i < timestamps.length; i++) {
-      const p = closePrices[i];
-      if (p === null || p === undefined) continue;
-
-      const dateObj = new Date(timestamps[i] * 1000);
-      let dateStr = "";
-      if (range === "1d") {
-        const hours = dateObj.getHours().toString().padStart(2, "0");
-        const minutes = dateObj.getMinutes().toString().padStart(2, "0");
-        dateStr = `${hours}:${minutes}`;
-      } else {
-        const month = (dateObj.getMonth() + 1).toString().padStart(2, "0");
-        const day = dateObj.getDate().toString().padStart(2, "0");
-        dateStr = `${month}/${day}`;
-      }
-
-      history.push({
-        date: dateStr,
-        price: parseFloat(p.toFixed(2))
-      });
-    }
-
-    return {
-      symbol,
-      companyName: STOCKS_METADATA[symbol]?.companyName || symbol,
-      price: parseFloat(price.toFixed(2)),
-      change: parseFloat(change.toFixed(2)),
-      changePercent: parseFloat(changePercent.toFixed(2)),
-      open: parseFloat((meta.regularMarketOpen || openPrices[0] || price).toFixed(2)),
-      high: parseFloat((meta.regularMarketDayHigh || Math.max(...highPrices.filter((x): x is number => x !== null)) || price).toFixed(2)),
-      low: parseFloat((meta.regularMarketDayLow || Math.min(...lowPrices.filter((x): x is number => x !== null)) || price).toFixed(2)),
-      previousClose: parseFloat(prevClose.toFixed(2)),
-      volume: meta.regularMarketVolume || volumes[volumes.length - 1] || 0,
-      lastUpdated: new Date().toLocaleTimeString(),
-      history
-    };
-  } catch (error) {
-    console.error(`Error fetching ${symbol} from Yahoo:`, error);
-    // Fallback
-    const fallbackHistory = generateFallbackHistory(symbol, range);
-    const lastPrice = fallbackHistory[fallbackHistory.length - 1].price;
-    const firstPrice = fallbackHistory[0].price;
-    const change = lastPrice - firstPrice;
-    const changePercent = (change / firstPrice) * 100;
-
-    return {
-      symbol,
-      companyName: STOCKS_METADATA[symbol]?.companyName || symbol,
-      price: lastPrice,
-      change: parseFloat(change.toFixed(2)),
-      changePercent: parseFloat(changePercent.toFixed(2)),
-      open: fallbackHistory[0].price,
-      high: parseFloat((lastPrice * 1.05).toFixed(2)),
-      low: parseFloat((lastPrice * 0.95).toFixed(2)),
-      previousClose: firstPrice,
-      volume: Math.floor(Math.random() * 5000000) + 1000000,
-      lastUpdated: `${new Date().toLocaleTimeString()} (Simulated)`,
-      history: fallbackHistory
-    };
-  }
+  console.warn("GEMINI_API_KEY is not defined. AI analysis is disabled.");
 }
 
 // 1. Get stock data for all stocks
 app.get("/api/stocks", async (req, res) => {
-  const range = (req.query.range as string) || "1m";
+  const rawRange = typeof req.query.range === "string" ? req.query.range : "1m";
+  const range = normalizeRange(rawRange);
+  if (!range) {
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(400).json({ error: "Unsupported range. Use one of: 1d, 5d, 1m, 6m, 1y" });
+  }
+  const rawSymbol = typeof req.query.symbol === "string" ? req.query.symbol.trim().toUpperCase() : "";
+  if (rawSymbol) {
+    if (!isValidSymbol(rawSymbol)) {
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(400).json({ error: "Invalid symbol" });
+    }
+    try {
+      const quote = await fetchStockFromYahoo(rawSymbol, range.canonical);
+      res.setHeader("Cache-Control", quote.status === "ok" ? "public, max-age=15" : "no-store");
+      return res.json(quote);
+    } catch (error) {
+      console.error("/api/stocks symbol failed:", error instanceof Error ? error.message : "unknown error");
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(500).json({ error: "Failed to fetch stock data" });
+    }
+  }
   try {
-    const promises = Object.keys(STOCKS_METADATA).map(symbol => fetchStockFromYahoo(symbol, range));
-    const results = await Promise.all(promises);
-    res.json(results);
-  } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    const results = await fetchAllStocks(range.canonical);
+    const allOk = results.every((quote) => quote.status === "ok");
+    res.setHeader("Cache-Control", allOk ? "public, max-age=15" : "no-store");
+    return res.json(results);
+  } catch (error) {
+    console.error("/api/stocks failed:", error instanceof Error ? error.message : "unknown error");
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(500).json({ error: "Failed to fetch stock data" });
+  }
+});
+
+app.get("/api/company-directory", (req, res) => {
+  try {
+    const response = searchCompanyDirectory(
+      companyDirectorySnapshot.records,
+      companyDirectorySnapshot.metadata,
+      parseCompanyDirectoryQuery(req.query)
+    );
+    res.setHeader("Cache-Control", "public, max-age=300, stale-while-revalidate=900");
+    return res.json(response);
+  } catch (error) {
+    if (error instanceof CompanyDirectoryQueryError) {
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(400).json({ error: { code: "INVALID_DIRECTORY_QUERY", message: error.message } });
+    }
+    console.error("/api/company-directory failed:", error instanceof Error ? error.message : "unknown error");
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(500).json({ error: { code: "DIRECTORY_UNAVAILABLE", message: "Company directory is unavailable." } });
+  }
+});
+
+app.get("/api/company-history", async (req, res) => {
+  const forwarded = req.headers["x-forwarded-for"];
+  const clientKey = (Array.isArray(forwarded) ? forwarded[0] : forwarded?.split(",")[0]?.trim())
+    || req.socket.remoteAddress
+    || "unknown";
+  if (!allowCompanyHistoryRequest(clientKey)) {
+    res.setHeader("Retry-After", "60");
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(429).json({ error: { code: "RATE_LIMITED", message: "History request limit reached. Try again shortly." } });
+  }
+  const symbol = req.query.symbol;
+  const range = req.query.range;
+  const exchange = req.query.exchange;
+  if (typeof symbol !== "string" || (range !== undefined && typeof range !== "string") ||
+    (exchange !== undefined && typeof exchange !== "string")) {
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(400).json({ error: { code: "INVALID_QUERY", message: "Supply one symbol, range, and optional exchange." } });
+  }
+  try {
+    const result = await getCompanyHistory(
+      symbol,
+      typeof range === "string" ? range : "1m",
+      typeof exchange === "string" ? exchange : null
+    );
+    if ("status" in result) {
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(result.status).json({ error: { code: result.code, message: result.message } });
+    }
+    res.setHeader("Cache-Control", "public, max-age=15, stale-while-revalidate=30");
+    return res.json({ quote: result.quote, directoryUpdatedAt: result.directoryUpdatedAt });
+  } catch (error) {
+    console.error("/api/company-history failed:", error instanceof Error ? error.message : "unknown error");
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(500).json({ error: { code: "HISTORY_UNAVAILABLE", message: "Historical prices could not be loaded." } });
+  }
+});
+
+app.get("/api/company/:symbol", async (req, res) => {
+  const lookup = findCompanySecurity(req.params.symbol, typeof req.query.exchange === "string" ? req.query.exchange : null);
+  if (lookup.error !== null) {
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(lookup.error === "ambiguous" ? 409 : 404).json({
+      error: {
+        code: lookup.error === "ambiguous" ? "AMBIGUOUS_SYMBOL" : "COMPANY_NOT_FOUND",
+        message: lookup.error === "ambiguous"
+          ? "This symbol is listed on multiple exchanges. Supply an exchange."
+          : "Company or security was not found in the directory."
+      }
+    });
+  }
+  const rawRange = typeof req.query.range === "string" ? req.query.range : "1m";
+  const range = normalizeRange(rawRange);
+  if (!range) {
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(400).json({ error: { code: "INVALID_RANGE", message: "Unsupported range." } });
+  }
+  try {
+    const history = await getCompanyHistory(
+      req.params.symbol,
+      range.canonical,
+      typeof req.query.exchange === "string" ? req.query.exchange : null
+    );
+    if ("status" in history) {
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(history.status).json({ error: { code: history.code, message: history.message } });
+    }
+    const quote = history.quote;
+    const context = await buildAnalysisContext(quote, "zh-TW");
+    res.setHeader("Cache-Control", "public, max-age=15, stale-while-revalidate=30");
+    return res.json({
+      record: lookup.record,
+      quote,
+      metadata: companyDirectorySnapshot.metadata,
+      details: {
+        profile: context.companyBackgroundBase,
+        financialMetrics: context.financialMetrics,
+        revenueBusinesses: context.revenueBusinesses,
+        unavailable: context.unavailable
+      }
+    });
+  } catch (error) {
+    console.error("/api/company failed:", error instanceof Error ? error.message : "unknown error");
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(500).json({ error: { code: "COMPANY_DETAIL_UNAVAILABLE", message: "Company detail could not be prepared." } });
+  }
+});
+
+app.get("/api/global/macro", (req, res) => {
+  const rawRefresh = req.query.refresh;
+  const refresh = typeof rawRefresh === "string"
+    ? rawRefresh
+    : Array.isArray(rawRefresh)
+      ? rawRefresh.filter((value): value is string => typeof value === "string")
+      : undefined;
+  return handleMacroRequest({
+    method: req.method,
+    headers: req.headers,
+    query: { refresh }
+  }, res);
+});
+
+function denyNotificationRoute(
+  res: express.Response,
+  status: number,
+  code: string,
+  message: string
+) {
+  res.set({
+    "Cache-Control": "private, no-store, max-age=0",
+    Pragma: "no-cache",
+    Expires: "0"
+  });
+  return res.status(status).json({ error: { code, message } });
+}
+
+for (const path of ["/api/whatsapp/status", "/api/whatsapp/settings", "/api/whatsapp/test"]) {
+  app.all(path, (_req, res) =>
+    denyNotificationRoute(res, 410, "DEPRECATED", "通知功能暂时停用，安全管理员认证尚未完成。")
+  );
+}
+
+for (const path of [
+  "/api/telegram/status",
+  "/api/telegram/settings",
+  "/api/telegram/test",
+  "/api/telegram/logs"
+]) {
+  app.all(path, (_req, res) =>
+    denyNotificationRoute(res, 503, "AUTHENTICATION_UNAVAILABLE", "安全管理员认证尚未完成，通知功能暂时停用。")
+  );
+}
+
+app.all("/api/cron", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  if (req.method !== "GET") {
+    res.set("Allow", "GET");
+    return res.status(405).json({ error: { code: "METHOD_NOT_ALLOWED", message: "Method not allowed" } });
+  }
+  const secret = process.env.CRON_SECRET;
+  if (!secret) {
+    return res.status(503).json({
+      error: { code: "CRON_AUTH_NOT_CONFIGURED", message: "Cron authorization is not configured" }
+    });
+  }
+  if (req.get("authorization") !== `Bearer ${secret}`) {
+    return res.status(401).json({ error: { code: "UNAUTHORIZED", message: "Unauthorized" } });
+  }
+  try {
+    const quotes = await fetchAllStocks("1d");
+    const message = [
+      "📈 *Stock Tracker Scheduled Alert* 📈",
+      `Sent: ${new Date().toISOString()}`,
+      "",
+      ...quotes.map(formatQuoteLine),
+      "",
+      `🔗 Live Dashboard: ${process.env.APP_URL || "http://localhost:3000"}`
+    ].join("\n");
+    const notification = await sendWhatsAppMessage(message);
+    return res.json({ success: true, timestamp: new Date().toISOString(), notification });
+  } catch (error) {
+    console.error("Express cron failed:", error instanceof Error ? error.message : "unknown error");
+    return res.status(500).json({ success: false, error: "Scheduled scrape failed" });
   }
 });
 
@@ -360,20 +406,46 @@ function getSimulatedAnalysis(symbol: string, companyName: string) {
   };
 }
 
-app.post("/api/stocks/analyze", async (req, res) => {
-  const { symbol } = req.body;
-  if (!symbol || !STOCKS_METADATA[symbol]) {
+const handleAnalysis = async (req: express.Request, res: express.Response) => {
+  const symbol = typeof req.body?.symbol === "string" ? req.body.symbol.trim().toUpperCase() : "";
+  if (!symbol || !isValidSymbol(symbol)) {
     return res.status(400).json({ error: "Invalid symbol provided" });
   }
 
-  const companyName = STOCKS_METADATA[symbol].companyName;
-
-  if (!ai) {
-    // Simulated AI response if API Key is not available
-    console.log("Simulating AI Analysis...");
-    const simulatedAnalysis = getSimulatedAnalysis(symbol, companyName);
-    return res.json(simulatedAnalysis);
+  let quote: StockQuote;
+  try {
+    quote = await fetchStockFromYahoo(symbol);
+  } catch (error) {
+    console.error("Analysis quote fetch failed:", error instanceof Error ? error.message : "unknown error");
+    return res.status(503).json({
+      error: { code: "QUOTE_UNAVAILABLE", message: "Current quote could not be obtained.", symbol }
+    });
   }
+  if (quote.status === "unavailable") {
+    return res.status(503).json({
+      error: {
+        code: "QUOTE_UNAVAILABLE",
+        message: quote.unavailableReason ?? "Current quote is unavailable; analysis was not generated.",
+        symbol
+      }
+    });
+  }
+  if (quote.status === "stale") {
+    return res.status(409).json({
+      error: {
+        code: "QUOTE_STALE",
+        message: "The latest quote is stale; current-price analysis is not available.",
+        symbol,
+        lastSuccessAt: quote.lastSuccessAt
+      }
+    });
+  }
+  if (!ai) {
+    return res.status(503).json({
+      error: { code: "ANALYSIS_PROVIDER_UNAVAILABLE", message: "AI analysis is not configured.", symbol }
+    });
+  }
+  const companyName = quote.companyName;
 
   try {
     console.log(`Analyzing ${symbol} with Gemini...`);
@@ -439,14 +511,16 @@ Format the output STRICTLY as a JSON object matching this schema:
       sources: sources.slice(0, 5), // Return first 5 unique sources
       lastAnalyzed: new Date().toLocaleString()
     });
-  } catch (error: any) {
-    console.error("Gemini API Error, falling back to offline analysis:", error);
-    // Graceful fallback to rich offline mock data so application never breaks
-    const fallback = getSimulatedAnalysis(symbol, companyName);
-    fallback.summary = `⚠️【系統提示：由於 Gemini API 調用次數達到限制，已自動為您加載本地預置深度分析報告】\n\n${fallback.summary}`;
-    res.json(fallback);
+  } catch (error) {
+    console.error("Gemini API Error:", error instanceof Error ? error.message : "unknown error");
+    return res.status(502).json({
+      error: { code: "ANALYSIS_PROVIDER_FAILED", message: "AI analysis could not be completed.", symbol }
+    });
   }
-});
+};
+
+app.post("/api/analyze", handleAnalysis);
+app.post("/api/stocks/analyze", handleAnalysis);
 
 // --- WhatsApp Notification Scheduler Implementation ---
 
@@ -844,36 +918,6 @@ async function sendWhatsAppMessage(body: string): Promise<{ success: boolean; st
   }
 }
 
-// Scheduled 15-minute Stock Scraper and WhatsApp Sender
-async function cronScrapeAndSend() {
-  console.log("Triggering 15-minute scheduled stock scrape and WhatsApp broadcast...");
-  try {
-    const symbols = Object.keys(STOCKS_METADATA);
-    const quotes = await Promise.all(symbols.map(sym => fetchStockFromYahoo(sym, "1d")));
-    
-    let messageBody = `📈 *Stock Tracker 15-Min Alert* 📈\n`;
-    messageBody += `Time: ${new Date().toLocaleString()}\n\n`;
-
-    quotes.forEach(q => {
-      const isPos = q.change >= 0;
-      const arrow = isPos ? "🔺" : "🔻";
-      const sign = isPos ? "+" : "";
-      messageBody += `*${q.symbol}*: $${q.price.toFixed(2)} (${arrow} ${sign}${q.changePercent.toFixed(2)}%)\n`;
-      messageBody += `Range: $${q.low.toFixed(1)} - $${q.high.toFixed(1)}\n\n`;
-    });
-
-    messageBody += `🔗 Live Dashboard:\n${process.env.APP_URL || 'http://localhost:3000'}`;
-
-    await sendWhatsAppMessage(messageBody);
-  } catch (error: any) {
-    console.error("Scheduled scrape failed:", error);
-  }
-}
-
-// Background Interval: 15 minutes = 15 * 60 * 1000 = 900000ms
-const FIFTEEN_MINUTES_MS = 15 * 60 * 1000;
-setInterval(cronScrapeAndSend, FIFTEEN_MINUTES_MS);
-
 // API Endpoint to check WhatsApp notification configurations and logs
 app.get("/api/whatsapp/status", (req, res) => {
   const settings = getSettings();
@@ -887,7 +931,6 @@ app.get("/api/whatsapp/status", (req, res) => {
       accountSidConfigured: !!process.env.TWILIO_ACCOUNT_SID,
       authTokenConfigured: !!process.env.TWILIO_AUTH_TOKEN,
       fromWhatsApp: process.env.TWILIO_WHATSAPP_FROM || "whatsapp:+14155238886",
-      intervalMs: FIFTEEN_MINUTES_MS,
       telegramBotToken: settings.telegramBotToken ? "******" : "",
       telegramChatId: settings.telegramChatId || "",
       serverchanKey: settings.serverchanKey ? "******" : "",
@@ -970,13 +1013,7 @@ app.post("/api/whatsapp/test", async (req, res) => {
     
     let messageBody = `🔔 *Stock Tracker Manual Test Alert* 🔔\n`;
     messageBody += `Time: ${new Date().toLocaleString()}\n\n`;
-
-    quotes.forEach(q => {
-      const isPos = q.change >= 0;
-      const arrow = isPos ? "🔺" : "🔻";
-      const sign = isPos ? "+" : "";
-      messageBody += `*${q.symbol}*: $${q.price.toFixed(2)} (${arrow} ${sign}${q.changePercent.toFixed(2)}%)\n`;
-    });
+    messageBody += quotes.map(formatQuoteLine).join("\n");
 
     messageBody += `\n🔗 Live Dashboard:\n${process.env.APP_URL || 'http://localhost:3000'}`;
 

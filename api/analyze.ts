@@ -1,7 +1,6 @@
 import type { VercelRequest, VercelResponse } from "@vercel/node";
-import { STOCKS_METADATA, fetchStockFromYahoo } from "../lib/stocksData.js";
+import { fetchStockFromYahoo } from "../lib/stocksData.js";
 import { buildAnalysisContext } from "../lib/analysisData.js";
-import { getSimulatedAnalysis } from "../lib/simulatedAnalysis.js";
 import { buildDataLimitations, computeTechnicalIndicators, deriveConfidence } from "../lib/technicalIndicators.js";
 import type {
   AnalysisContext,
@@ -582,23 +581,49 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     return;
   }
 
-  const companyName = STOCKS_METADATA[symbol]?.companyName ?? symbol;
   const locale = typeof request.locale === "string" && request.locale ? request.locale : "zh-TW";
 
   let context: AnalysisContext;
   try {
     const quote = await fetchStockFromYahoo(symbol);
+    if (quote.status === "unavailable") {
+      res.setHeader("Cache-Control", "no-store");
+      res.status(503).json({
+        error: {
+          code: "QUOTE_UNAVAILABLE",
+          message: quote.unavailableReason ?? "Current quote is unavailable; analysis was not generated.",
+          symbol
+        }
+      });
+      return;
+    }
+    if (quote.status === "stale") {
+      res.setHeader("Cache-Control", "no-store");
+      res.status(409).json({
+        error: {
+          code: "QUOTE_STALE",
+          message: "The latest quote is stale; current-price analysis is not available.",
+          symbol,
+          lastSuccessAt: quote.lastSuccessAt
+        }
+      });
+      return;
+    }
     context = await buildAnalysisContext(quote, locale);
     context.technicals = computeTechnicalIndicators(quote);
   } catch (error) {
-    console.error("Analysis context unavailable; returning null-safe fallback", error);
-    res.status(200).json(await getSimulatedAnalysis(symbol, companyName));
+    console.error("Analysis context unavailable:", error instanceof Error ? error.message : "unknown error");
+    res.status(503).json({
+      error: { code: "ANALYSIS_CONTEXT_UNAVAILABLE", message: "Analysis context could not be prepared.", symbol }
+    });
     return;
   }
 
   const dataLimitations = buildDataLimitations(context);
   if (!process.env.GEMINI_API_KEY) {
-    res.status(200).json(await getSimulatedAnalysis(symbol, companyName, context));
+    res.status(503).json({
+      error: { code: "ANALYSIS_PROVIDER_UNAVAILABLE", message: "AI analysis is not configured.", symbol }
+    });
     return;
   }
 
@@ -606,7 +631,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     const raw = await requestGemini(buildPrompt(context, dataLimitations), buildSystemInstruction(localeToLanguageInstruction(locale)));
     res.status(200).json(shapeAnalysisResult(raw, context, dataLimitations));
   } catch (error) {
-    console.error("Gemini analysis failed; returning null-safe fallback", error);
-    res.status(200).json(await getSimulatedAnalysis(symbol, companyName, context));
+    console.error("Gemini analysis failed:", error instanceof Error ? error.message : "unknown error");
+    res.status(502).json({
+      error: { code: "ANALYSIS_PROVIDER_FAILED", message: "AI analysis could not be completed.", symbol }
+    });
   }
 }

@@ -76,7 +76,11 @@ export function computeTechnicalIndicators(quote: StockQuote): TechnicalIndicato
   const supportLevel = round(Math.min(Math.min(...prices), quote.low ?? Number.POSITIVE_INFINITY));
   const resistanceLevel = round(Math.max(Math.max(...prices), quote.high ?? Number.NEGATIVE_INFINITY));
   const range = resistanceLevel - supportLevel;
-  const pricePositionInRange = range > 0 ? round(Math.min(1, Math.max(0, (quote.price - supportLevel) / range)), 3) : null;
+  const volume = quote.volume;
+  const pricePositionInRange =
+    range > 0 && quote.price !== null
+      ? round(Math.min(1, Math.max(0, (quote.price - supportLevel) / range)), 3)
+      : null;
   const dataSufficiency: ConfidenceLevel = historyPoints >= 20 ? "high" : historyPoints >= 8 ? "medium" : "low";
 
   return {
@@ -90,7 +94,10 @@ export function computeTechnicalIndicators(quote: StockQuote): TechnicalIndicato
     supportLevel,
     resistanceLevel,
     pricePositionInRange,
-    volumeNote: `目前成交量約為 ${quote.volume.toLocaleString()}（單一時間點快照）；缺少逐日成交量序列，不能推論 OBV 或量價背離。`,
+    volumeNote:
+      volume === null
+        ? "來源未提供成交量；缺少逐日成交量序列，不能推論 OBV 或量價背離。"
+        : `目前成交量約為 ${volume.toLocaleString()}（單一時間點快照）；缺少逐日成交量序列，不能推論 OBV 或量價背離。`,
     historyPoints,
     dataSufficiency
   };

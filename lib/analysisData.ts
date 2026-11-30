@@ -81,7 +81,16 @@ function aiPlaceholder<T>(reason: UnavailableReason): SourcedField<T> {
 
 function yahooCompanyName(quote: StockQuote): SourcedField<string> {
   const name = typeof quote.companyName === "string" && quote.companyName.trim() ? quote.companyName : null;
-  return apiField(name, "Yahoo Finance", null, "StockQuote.companyName", quote.lastUpdated || null, null, false, "尚無可用資料");
+  return apiField(
+    name,
+    "Yahoo Finance",
+    null,
+    "StockQuote.companyName",
+    quote.lastSuccessAt,
+    null,
+    quote.status === "stale",
+    "尚無可用資料"
+  );
 }
 
 function unavailableReasonForMarket(symbol: string): UnavailableReason {

@@ -1,7 +1,18 @@
 import React from "react";
-import { ArrowUpRight, ArrowDownRight, RefreshCw } from "lucide-react";
+import { ArrowUpRight, ArrowDownRight, Minus, RefreshCw, AlertTriangle } from "lucide-react";
 import { ResponsiveContainer, LineChart, Line, YAxis } from "recharts";
 import { StockQuote } from "../types";
+import {
+  MISSING,
+  direction,
+  formatIsoTime,
+  formatPercent,
+  formatPrice,
+  formatRangeText,
+  formatSigned,
+  formatVolume,
+  statusLabel
+} from "../quoteUtils";
 
 interface StockCardProps {
   stock: StockQuote;
@@ -11,6 +22,13 @@ interface StockCardProps {
   isAnalyzing: boolean;
 }
 
+const TONE = {
+  up: { badge: "bg-emerald-50 text-emerald-700", text: "text-emerald-600", stroke: "#10b981" },
+  down: { badge: "bg-rose-50 text-rose-700", text: "text-rose-600", stroke: "#f43f5e" },
+  flat: { badge: "bg-slate-100 text-slate-600", text: "text-slate-500", stroke: "#64748b" },
+  unknown: { badge: "bg-slate-100 text-slate-400", text: "text-slate-400", stroke: "#94a3b8" }
+} as const;
+
 export const StockCard: React.FC<StockCardProps> = ({
   stock,
   isSelected,
@@ -18,18 +36,10 @@ export const StockCard: React.FC<StockCardProps> = ({
   onAnalyze,
   isAnalyzing
 }) => {
-  const isPositive = stock.change >= 0;
-
-  // Format volume for display (e.g. 1.2M)
-  const formatVolume = (vol: number) => {
-    if (vol >= 1000000) {
-      return `${(vol / 1000000).toFixed(2)}M`;
-    }
-    if (vol >= 1000) {
-      return `${(vol / 1000).toFixed(1)}K`;
-    }
-    return vol.toString();
-  };
+  const dir = direction(stock.change);
+  const tone = TONE[dir];
+  const unavailable = stock.status === "unavailable";
+  const stale = stock.status === "stale";
 
   return (
     <div
@@ -51,39 +61,47 @@ export const StockCard: React.FC<StockCardProps> = ({
             {stock.companyName}
           </h3>
         </div>
-        <div className={`flex items-center gap-0.5 px-2 py-1 rounded-full text-xs font-semibold ${
-          isPositive ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-700"
-        }`}>
-          {isPositive ? <ArrowUpRight className="w-3 h-3" /> : <ArrowDownRight className="w-3 h-3" />}
-          <span>{isPositive ? "+" : ""}{stock.changePercent.toFixed(2)}%</span>
+        <div className={`flex items-center gap-0.5 px-2 py-1 rounded-full text-xs font-semibold ${tone.badge}`}>
+          {dir === "up" ? <ArrowUpRight className="w-3 h-3" /> : dir === "down" ? <ArrowDownRight className="w-3 h-3" /> : <Minus className="w-3 h-3" />}
+          <span>{formatPercent(stock.changePercent)}</span>
         </div>
       </div>
+
+      {(stale || unavailable) && (
+        <div className={`mt-3 flex items-start gap-1.5 rounded-lg border px-2 py-1.5 text-[11px] leading-snug ${
+          unavailable ? "border-slate-200 bg-slate-50 text-slate-600" : "border-amber-200 bg-amber-50 text-amber-800"
+        }`}>
+          <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
+          <span>
+            <span className="font-semibold">{statusLabel(stock.status)}</span>
+            {stock.unavailableReason ? `：${stock.unavailableReason}` : ""}
+            {stale ? `。最后成功同步：${formatIsoTime(stock.lastSuccessAt, stock.timezone)}` : ""}
+          </span>
+        </div>
+      )}
 
       {/* Pricing and Sparkline Row */}
       <div className="flex items-end justify-between mt-4">
         <div>
           <div className="text-3xl font-bold font-sans tracking-tight text-slate-900">
-            ${stock.price.toFixed(2)}
+            {formatPrice(stock.price)}
           </div>
-          <div className={`text-xs font-medium mt-1 ${isPositive ? "text-emerald-600" : "text-rose-600"}`}>
-            {isPositive ? "+" : ""}{stock.change.toFixed(2)} (Today)
+          <div className={`text-xs font-medium mt-1 ${tone.text}`}>
+            {formatSigned(stock.change)} (较前一交易日收盘)
           </div>
         </div>
 
-        {/* Small Sparkline */}
         <div className="w-24 h-12 overflow-hidden opacity-85">
-          <ResponsiveContainer width="100%" height="100%">
-            <LineChart data={stock.history}>
-              <YAxis domain={["dataMin", "dataMax"]} hide />
-              <Line
-                type="monotone"
-                dataKey="price"
-                stroke={isPositive ? "#10b981" : "#f43f5e"}
-                strokeWidth={1.5}
-                dot={false}
-              />
-            </LineChart>
-          </ResponsiveContainer>
+          {stock.history.length > 1 ? (
+            <ResponsiveContainer width="100%" height="100%">
+              <LineChart data={stock.history}>
+                <YAxis domain={["dataMin", "dataMax"]} hide />
+                <Line type="monotone" dataKey="price" stroke={tone.stroke} strokeWidth={1.5} dot={false} />
+              </LineChart>
+            </ResponsiveContainer>
+          ) : (
+            <div className="flex h-full items-center justify-center text-[10px] text-slate-300">{MISSING}</div>
+          )}
         </div>
       </div>
 
@@ -91,13 +109,11 @@ export const StockCard: React.FC<StockCardProps> = ({
       <div className="grid grid-cols-3 gap-2 mt-4 pt-3 border-t border-slate-100 text-[11px] font-mono text-slate-400">
         <div>
           <div className="text-slate-400">Open</div>
-          <div className="font-semibold text-slate-700">${stock.open.toFixed(2)}</div>
+          <div className="font-semibold text-slate-700">{formatPrice(stock.open)}</div>
         </div>
         <div>
           <div className="text-slate-400">Range</div>
-          <div className="font-semibold text-slate-700 truncate">
-            ${stock.low.toFixed(1)}-${stock.high.toFixed(1)}
-          </div>
+          <div className="font-semibold text-slate-700 truncate">{formatRangeText(stock.low, stock.high)}</div>
         </div>
         <div>
           <div className="text-slate-400">Volume</div>
@@ -105,15 +121,19 @@ export const StockCard: React.FC<StockCardProps> = ({
         </div>
       </div>
 
-      {/* AI Analyst Shortcut Button */}
-      <div className="mt-4 flex items-center justify-between" onClick={(e) => e.stopPropagation()}>
-        <span className="text-[10px] text-slate-400">
-          Updated: {stock.lastUpdated.split(" ")[0]}
-        </span>
+      <div className="mt-3 space-y-0.5 text-[10px] text-slate-400">
+        <div>来源：{stock.source ?? MISSING}</div>
+        <div>报价时间：{formatIsoTime(stock.marketTime, stock.timezone)}</div>
+        <div>系统抓取：{formatIsoTime(stock.fetchedAt)}</div>
+        <div>最后成功同步：{formatIsoTime(stock.lastSuccessAt)}</div>
+      </div>
+
+      <div className="mt-4 flex items-center justify-end" onClick={(e) => e.stopPropagation()}>
         <button
           id={`btn-analyze-${stock.symbol}`}
           onClick={onAnalyze}
-          disabled={isAnalyzing}
+          disabled={isAnalyzing || stock.status !== "ok"}
+          title={stock.status !== "ok" ? "仅当前有效行情可发起分析" : undefined}
           className="flex items-center gap-1 py-1 px-2.5 rounded-lg bg-slate-900 text-[11px] font-medium text-white hover:bg-slate-800 transition-colors disabled:opacity-50 cursor-pointer"
         >
           <RefreshCw className={`w-3 h-3 ${isAnalyzing ? "animate-spin" : ""}`} />
