@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
@@ -40,6 +41,17 @@ test("directory snapshot is a real deployable snapshot rather than a browser see
   assert.deepEqual(onDisk.metadata.sourceFieldAudit.securityTypeColumns, []);
   assert.equal(onDisk.metadata.sourceFieldAudit.listingStatusColumn, "delisted");
   assert.equal(onDisk.metadata.exclusionAudit.inferredByName.recordCount, 923);
+});
+
+test("server directory module loads in native Node ESM and executes a directory query", () => {
+  const output = execFileSync(process.execPath, [
+    "--import",
+    "tsx",
+    "--input-type=module",
+    "-e",
+    "import { companyDirectorySnapshot, parseCompanyDirectoryQuery, searchCompanyDirectory } from './lib/companyDirectory.ts'; const result = searchCompanyDirectory(companyDirectorySnapshot.records, companyDirectorySnapshot.metadata, parseCompanyDirectoryQuery({ q: 'AAPL' })); if (result.records[0]?.security.symbol !== 'AAPL') throw new Error('Directory query failed'); console.log(JSON.stringify({ records: companyDirectorySnapshot.records.length, symbol: result.records[0].security.symbol }));"
+  ], { cwd: process.cwd(), encoding: "utf8" });
+  assert.deepEqual(JSON.parse(output), { records: 5830, symbol: "AAPL" });
 });
 
 test("snapshot import keeps name-only type claims unknown and separates delisted from inferred exclusions", () => {

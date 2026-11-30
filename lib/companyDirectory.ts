@@ -1,4 +1,4 @@
-import snapshotJson from "../data/company-directory.json";
+import snapshotJson from "../data/company-directory.json" with { type: "json" };
 import type {
   CompanyDirectoryMetadata,
   CompanyDirectoryRecord,

@@ -7,6 +7,7 @@ import type {
   CompanySecurityType,
   StockQuote
 } from "../types.js";
+import { readCompanyDirectoryResponse } from "../companyDirectoryResponse.js";
 import { normalizeQuote } from "../quoteUtils.js";
 import { StockChart } from "./StockChart.js";
 
@@ -66,19 +67,16 @@ export function CompanyDirectoryPage() {
     if (industry) params.set("industry", industry);
     fetch(`/api/company-directory?${params}`, { signal: controller.signal })
       .then(async (response) => {
-        const body: unknown = await response.json();
         if (controller.signal.aborted) return;
-        if (!response.ok) {
-          const message = typeof body === "object" && body !== null && "error" in body
-            ? String((body as { error: { message?: string } }).error.message ?? "Request failed")
-            : "Request failed";
-          throw new Error(message);
-        }
-        setData(body as CompanyDirectorySearchResponse);
+        const body = await readCompanyDirectoryResponse(response);
+        if (controller.signal.aborted) return;
+        setData(body);
       })
       .catch((reason: unknown) => {
         if (reason instanceof DOMException && reason.name === "AbortError") return;
-        setError(reason instanceof Error ? reason.message : "Directory request failed");
+        setError(reason instanceof Error && reason.message.startsWith("目录加载失败")
+          ? reason.message
+          : "目录加载失败：无法连接服务器，请稍后重试。");
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
@@ -211,8 +209,12 @@ export function CompanyDirectoryPage() {
         </section>
 
         {error && (
-          <div className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
-            <AlertTriangle className="h-4 w-4" /> {error}
+          <div role="alert" className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span className="flex-1">{error}</span>
+            <button type="button" onClick={requestDirectory} className="shrink-0 font-semibold underline underline-offset-2">
+              重试
+            </button>
           </div>
         )}
 
