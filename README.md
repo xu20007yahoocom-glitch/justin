@@ -43,7 +43,9 @@ npm run build                  # Vite 前端构建及 Express 服务 bundle
 
 ## 通知状态与待处理事项
 
-仪表板中的 Telegram 通知界面目前停用；Vercel Telegram 接口 fail-closed，旧 Vercel WhatsApp 接口已弃用。但 `server.ts` 本地 Express 开发服务器仍保留旧 `/api/whatsapp/status`、`/api/whatsapp/settings` 和 `/api/whatsapp/test` 路由；如果配置了真实渠道凭证，测试路由可能发送真实通知。因此不能将所有运行模式的通知接口视为已停用。不要公开暴露该开发服务器或调用这些旧路由；重新启用前须先完成认证和用户隔离。
+仪表板中的 Telegram 通知界面目前停用；Vercel Telegram 接口 fail-closed。Express 旧 WhatsApp 路由 `/api/whatsapp/status`、`/api/whatsapp/settings` 和 `/api/whatsapp/test` 由前置处理统一返回 HTTP 410；当前不会读取配置、修改设置或发送测试推播。后置旧处理器仍存在，属于待清理代码，并未删除。Vercel 对应的旧 WhatsApp 接口固定返回 HTTP 410。
+
+本次核查仅针对上述 Express 与 Vercel 旧 WhatsApp 路由、其方法与前置处理顺序，并对本机状态 GET 路由作了只读响应检查；这不构成全面安全审计，也不代表其他功能或接口均已完成安全审查。
 
 **数据授权尚未核实。** 当前代码和快照不代表已获得 FinanceDatabase 软件／数据再分发权或 Yahoo Finance 行情展示许可。公开部署或商业展示前，须核对并取得适用授权。
 
